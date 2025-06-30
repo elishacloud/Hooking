@@ -12,9 +12,6 @@
 *   2. Altered source versions must  be plainly  marked as such, and  must not be  misrepresented  as
 *      being the original software.
 *   3. This notice may not be removed or altered from any source distribution.
-*
-* Created from source code found in DxWnd v2.03.99
-* https://sourceforge.net/projects/dxwnd/
 */
 
 // return:
@@ -22,7 +19,7 @@
 // addr = address of the original function
 
 #include "Hook.h"
-#include "Disasm.cpp"
+#include "Disasm.h"
 
 namespace Hook
 {
@@ -146,7 +143,7 @@ inline void* Hook::OverwriteHeaderWithPadding(BYTE* patch_address, const char* a
 		reinterpret_cast<char*>(patch_address + 5), &module);
 
 #ifdef _DEBUG
-	Logging::LogFormat(__FUNCTION__ ": api=%s addr=%p headersize=%d hook=%p", apiname, (patch_address + 5), ByteNum, hookproc);
+	Logging::LogFormat(__FUNCTION__ " api=%s addr=%p headersize=%d hook=%p", apiname, (patch_address + 5), ByteNum, hookproc);
 #endif
 	return new_mem;
 }
@@ -229,7 +226,7 @@ inline void* Hook::RewriteHeader(BYTE* patch_address, const char* apiname, void*
 		reinterpret_cast<char*>(patch_address + 5), &module);
 
 #ifdef _DEBUG
-	Logging::LogFormat(__FUNCTION__ ": api=%s addr=%p headersize=%d hook=%p", apiname, (patch_address + 5), ByteNum, hookproc);
+	Logging::LogFormat(__FUNCTION__ " api=%s addr=%p headersize=%d hook=%p", apiname, (patch_address + 5), ByteNum, hookproc);
 #endif
 	return new_mem;
 }
@@ -237,7 +234,7 @@ inline void* Hook::RewriteHeader(BYTE* patch_address, const char* apiname, void*
 void* Hook::HotPatch(void* apiproc, const char* apiname, void* hookproc)
 {
 #ifdef _DEBUG
-	Logging::LogFormat(__FUNCTION__ ": api=%s addr=%p hook=%p", apiname, apiproc, hookproc);
+	Logging::LogFormat(__FUNCTION__ " api=%s addr=%p hook=%p", apiname, apiproc, hookproc);
 #endif
 
 	// Check API address

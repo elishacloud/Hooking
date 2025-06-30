@@ -17,7 +17,4 @@ namespace Hook
 
 	// HotPatch hooks
 	void* HotPatch(void* apiproc, const char* apiname, void* hookproc);
-
-	// IATPatch hooks
-	void* IATPatch(HMODULE module, const char* apiname, void* hookproc);
 }

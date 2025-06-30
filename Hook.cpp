@@ -13,14 +13,8 @@
 *      being the original software.
 *   3. This notice may not be removed or altered from any source distribution.
 *
-* Created from source code found in DxWnd v2.03.99
-* https://sourceforge.net/projects/dxwnd/
-*
 * Created from source code found in DDrawCompat v0.5.4
 * https://github.com/narzoul/DDrawCompat
-*
-* Code in GetProcAddress function taken from source code found on rohitab.com
-* http://www.rohitab.com/discuss/topic/40594-parsing-pe-export-table/
 */
 
 #include "Hook.h"
@@ -28,80 +22,110 @@
 #include <stdio.h>
 #include <psapi.h>
 
-// Get pointer for function name from binary file
-FARPROC Hook::GetProcAddress(HMODULE hModule, LPCSTR FunctionName)
+// Get pointer for function name from binary file in memory
+FARPROC Hook::GetProcAddress(HMODULE hModule, LPCSTR functionName)
 {
-	if (!FunctionName || !hModule)
+	if (!hModule || !functionName)
 	{
-		Logging::LogFormat(__FUNCTION__ ": NULL module or function name.");
+		Logging::LogFormat(__FUNCTION__ " Invalid module or function name.");
 		return nullptr;
 	}
 
-#ifdef _DEBUG
-	Logging::LogFormat(__FUNCTION__ ": Searching for %s.", FunctionName);
-#endif
-
-	FARPROC functAddr = ::GetProcAddress(hModule, FunctionName);
-
-	__try {
-		PIMAGE_DOS_HEADER pIDH = (PIMAGE_DOS_HEADER)hModule;
-
-		if (pIDH->e_magic != IMAGE_DOS_SIGNATURE)
+	// Use Windows' built-in function as fallback
+	FARPROC fallback = ::GetProcAddress(hModule, functionName);
+	if (!fallback)
+	{
+		if (HIWORD(functionName) == 0)
 		{
-			Logging::LogFormat(__FUNCTION__ " Error: %s is not IMAGE_DOS_SIGNATURE.", FunctionName);
-			return functAddr;
+			Logging::LogFormat(__FUNCTION__ " Windows API couldn't find ordinal %u", LOWORD(functionName));
+		}
+		else
+		{
+			Logging::LogFormat(__FUNCTION__ " Windows API couldn't find %s", functionName);
+		}
+	}
+
+	__try
+	{
+		auto* dos = reinterpret_cast<const IMAGE_DOS_HEADER*>(hModule);
+		if (dos->e_magic != IMAGE_DOS_SIGNATURE)
+		{
+			Logging::LogFormat(__FUNCTION__ " Not a valid DOS header.");
+			return fallback;
 		}
 
-		PIMAGE_NT_HEADERS pINH = (PIMAGE_NT_HEADERS)((LPBYTE)hModule + pIDH->e_lfanew);
-
-		if (pINH->Signature != IMAGE_NT_SIGNATURE)
+		auto* nt = reinterpret_cast<const IMAGE_NT_HEADERS*>(
+			reinterpret_cast<const BYTE*>(hModule) + dos->e_lfanew);
+		if (nt->Signature != IMAGE_NT_SIGNATURE)
 		{
-			Logging::LogFormat(__FUNCTION__ " Error: %s is not IMAGE_NT_SIGNATURE.", FunctionName);
-			return functAddr;
+			Logging::LogFormat(__FUNCTION__ " Not a valid NT header.");
+			return fallback;
 		}
 
-		if (pINH->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_EXPORT].VirtualAddress == 0 ||
-			pINH->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_EXPORT].Size == 0)
+		const IMAGE_DATA_DIRECTORY& exportDir = nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_EXPORT];
+		if (!exportDir.VirtualAddress || !exportDir.Size)
 		{
-			Logging::LogFormat(__FUNCTION__ " Error: Could not get VirtualAddress in %s.", FunctionName);
-			return functAddr;
+			Logging::LogFormat(__FUNCTION__ " No export directory present.");
+			return fallback;
 		}
 
-		PIMAGE_EXPORT_DIRECTORY pIED = (PIMAGE_EXPORT_DIRECTORY)((LPBYTE)hModule +
-			pINH->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_EXPORT].VirtualAddress);
+		auto* exports = reinterpret_cast<const IMAGE_EXPORT_DIRECTORY*>(
+			reinterpret_cast<const BYTE*>(hModule) + exportDir.VirtualAddress);
 
-		if (pIED->NumberOfNames == 0 || pIED->NumberOfFunctions == 0)
+		const DWORD* funcAddrs = reinterpret_cast<const DWORD*>(
+			reinterpret_cast<const BYTE*>(hModule) + exports->AddressOfFunctions);
+		const DWORD* nameAddrs = reinterpret_cast<const DWORD*>(
+			reinterpret_cast<const BYTE*>(hModule) + exports->AddressOfNames);
+		const WORD* ordinals = reinterpret_cast<const WORD*>(
+			reinterpret_cast<const BYTE*>(hModule) + exports->AddressOfNameOrdinals);
+
+		// Handle ordinal lookup
+		if (HIWORD(functionName) == 0)
 		{
-			// No export names or functions available
-			Logging::LogFormat(__FUNCTION__ " Error: No export names or functions in %s.", FunctionName);
-			return functAddr;
-		}
+			WORD ordinal = LOWORD(functionName);
+			WORD base = static_cast<WORD>(exports->Base);
 
-		PDWORD Address = (PDWORD)((LPBYTE)hModule + pIED->AddressOfFunctions);
-		PDWORD Name = (PDWORD)((LPBYTE)hModule + pIED->AddressOfNames);
-		PWORD Ordinals = (PWORD)((LPBYTE)hModule + pIED->AddressOfNameOrdinals);
-
-		for (DWORD i = 0; i < pIED->NumberOfFunctions; i++)
-		{
-			if (i < pIED->NumberOfNames)
+			if (ordinal < base || (ordinal - base) >= (int)exports->NumberOfFunctions)
 			{
-				const char* currentName = (char*)hModule + Name[i];
-				if (!strcmp(FunctionName, currentName))
+				Logging::LogFormat(__FUNCTION__ " Ordinal %u out of range (Base=%u Count=%u)", ordinal, base, exports->NumberOfFunctions);
+				return fallback;
+			}
+
+			DWORD rva = funcAddrs[ordinal - base];
+			return reinterpret_cast<FARPROC>(reinterpret_cast<const BYTE*>(hModule) + rva);
+		}
+		// Handle name lookup
+		else
+		{
+			for (DWORD i = 0; i < exports->NumberOfNames; ++i)
+			{
+				const char* name = reinterpret_cast<const char*>(
+					reinterpret_cast<const BYTE*>(hModule) + nameAddrs[i]);
+
+				if (strcmp(functionName, name) == 0)
 				{
-					return (FARPROC)((DWORD)Address[Ordinals[i]] + (DWORD)hModule);
+					WORD ordinal = ordinals[i];
+					DWORD rva = funcAddrs[ordinal];
+					return reinterpret_cast<FARPROC>(reinterpret_cast<const BYTE*>(hModule) + rva);
 				}
 			}
 		}
 	}
 	__except (EXCEPTION_EXECUTE_HANDLER)
 	{
-		DWORD ErrorCode = GetExceptionCode();
-		Logging::LogFormat(__FUNCTION__ " Error: Exception caught: %x", ErrorCode);
+		Logging::LogFormat(__FUNCTION__ " Exception caught while parsing export table. Code=0x%08X", GetExceptionCode());
 	}
 
-	// Exit function
-	Logging::LogFormat(__FUNCTION__ " Error: Could not find %s.", FunctionName);
-	return functAddr;
+	if (HIWORD(functionName) == 0)
+	{
+		Logging::LogFormat(__FUNCTION__ " Ordinal %u not found in export table.", LOWORD(functionName));
+	}
+	else
+	{
+		Logging::LogFormat(__FUNCTION__ " %s not found in export table.", functionName);
+	}
+
+	return fallback;
 }
 
 std::string Hook::funcPtrToStr(const void* funcPtr)
@@ -114,7 +138,7 @@ std::string Hook::funcPtrToStr(const void* funcPtr)
 	{
 		char path[MAX_PATH] = {};
 		GetModuleFileNameA(module, path, MAX_PATH);
-		oss << path << "+0x" << std::hex << reinterpret_cast<DWORD>(funcPtr) - reinterpret_cast<DWORD>(module);
+		oss << path << "+0x" << std::hex << reinterpret_cast<DWORD>(funcPtr) - reinterpret_cast<DWORD>(module) << std::dec;
 	}
 	else
 	{
@@ -128,12 +152,12 @@ bool Hook::CheckExportAddress(HMODULE hModule, void* AddressCheck)
 {
 	if (!hModule)
 	{
-		Logging::LogFormat(__FUNCTION__ ": NULL module.");
+		Logging::LogFormat(__FUNCTION__ " NULL module.");
 		return false;
 	}
 
 #ifdef _DEBUG
-	Logging::LogFormat(__FUNCTION__ ": Checking address %p.", AddressCheck);
+	Logging::LogFormat(__FUNCTION__ " Checking address %p.", AddressCheck);
 #endif
 
 	__try {
@@ -206,7 +230,7 @@ HMODULE Hook::GetModuleHandle(char* ProcName)
 	}
 
 #ifdef _DEBUG
-	Logging::Log() << __FUNCTION__ << ": Searching for " << ProcName << ".";
+	Logging::Log() << __FUNCTION__ << " Searching for " << ProcName << ".";
 #endif
 
 	// Get a handle to the process.

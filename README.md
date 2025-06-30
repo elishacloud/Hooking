@@ -2,7 +2,7 @@
 This project does API hooking using hot patching and IAT patching.  It is intended to be used for use as a submodule in other projects to reduce code redundancy.
 
 ### License
-Copyright (C) 2022 Elisha Riedlinger
+Copyright (C) 2025 Elisha Riedlinger
 
 This software is provided 'as-is', without any express or implied warranty. In no event will the author(s) be held liable for any damages arising from the use of this software. Permission is granted to anyone to use this software for any purpose, including commercial applications, and to alter it and redistribute it freely, subject to the following restrictions:
 
@@ -13,8 +13,6 @@ This software is provided 'as-is', without any express or implied warranty. In n
 This project uses code from several other projects. Below is a list of locations that source code was taken from:
 
  - [DDrawCompat](https://github.com/narzoul/DDrawCompat/): Includes code from DDrawCompat for API hooking.
- - [DxWnd](https://sourceforge.net/projects/dxwnd/): Includes code from DxWnd for API hooking.
- - [GetFunctionAddress](http://www.rohitab.com/discuss/topic/40594-parsing-pe-export-table/): Includes code from rohitab.com to parse the PE export table.
 
 ### Development
 This project is written to work with Microsoft Visual Studio C++.
