@@ -22,110 +22,455 @@
 #include <stdio.h>
 #include <psapi.h>
 
+namespace
+{
+	constexpr DWORD MAX_EXPORT_NAME_LENGTH = 4096;
+
+	bool IsReadableMemory(const void* address, SIZE_T size, const void* expectedAllocationBase = nullptr)
+	{
+		if (!address || !size)
+		{
+			return false;
+		}
+
+		const ULONG_PTR start = reinterpret_cast<ULONG_PTR>(address);
+
+		if (size > (MAXULONG_PTR - start))
+		{
+			return false;
+		}
+
+		const ULONG_PTR end = start + size;
+		ULONG_PTR current = start;
+
+		while (current < end)
+		{
+			MEMORY_BASIC_INFORMATION mbi = {};
+
+			if (!VirtualQuery(reinterpret_cast<const void*>(current), &mbi, sizeof(mbi)))
+			{
+				return false;
+			}
+
+			if (expectedAllocationBase &&
+				mbi.AllocationBase != expectedAllocationBase)
+			{
+				return false;
+			}
+
+			if (mbi.State != MEM_COMMIT ||
+				(mbi.Protect & (PAGE_GUARD | PAGE_NOACCESS)))
+			{
+				return false;
+			}
+
+			const DWORD protection = mbi.Protect & 0xFF;
+
+			if (protection != PAGE_READONLY &&
+				protection != PAGE_READWRITE &&
+				protection != PAGE_WRITECOPY &&
+				protection != PAGE_EXECUTE_READ &&
+				protection != PAGE_EXECUTE_READWRITE &&
+				protection != PAGE_EXECUTE_WRITECOPY)
+			{
+				return false;
+			}
+
+			const ULONG_PTR regionStart = reinterpret_cast<ULONG_PTR>(mbi.BaseAddress);
+
+			if (mbi.RegionSize > (MAXULONG_PTR - regionStart))
+			{
+				return false;
+			}
+
+			const ULONG_PTR regionEnd = regionStart + mbi.RegionSize;
+
+			if (current < regionStart || current >= regionEnd)
+			{
+				return false;
+			}
+
+			current = (regionEnd < end) ? regionEnd : end;
+		}
+
+		return true;
+	}
+
+	bool IsValidImageRange(const BYTE* base, DWORD imageSize, DWORD rva, SIZE_T size)
+	{
+		if (!base || !size || rva >= imageSize ||
+			size > static_cast<SIZE_T>(imageSize - rva))
+		{
+			return false;
+		}
+
+		return IsReadableMemory(base + rva, size, base);
+	}
+
+	bool ReadImageString(const BYTE* base, DWORD imageSize, DWORD rva, char* buffer, SIZE_T bufferSize)
+	{
+		if (!buffer || bufferSize < 2 || rva >= imageSize)
+		{
+			return false;
+		}
+
+		const SIZE_T maxLength = min(bufferSize - 1, static_cast<SIZE_T>(imageSize - rva));
+
+		for (SIZE_T i = 0; i < maxLength; ++i)
+		{
+			if (!IsValidImageRange(base, imageSize, rva + static_cast<DWORD>(i), 1))
+			{
+				return false;
+			}
+
+			const char c = reinterpret_cast<const char*>(base + rva)[i];
+
+			if (!c)
+			{
+				buffer[i] = '\0';
+				return true;
+			}
+
+			buffer[i] = c;
+		}
+
+		buffer[0] = '\0';
+		return false;
+	}
+
+	FARPROC ResolveForwardedExport(const char* forwarder)
+	{
+		if (!forwarder)
+		{
+			return nullptr;
+		}
+
+		char moduleName[MAX_EXPORT_NAME_LENGTH] = {};
+		const char* functionName = nullptr;
+
+		const char* separator = strchr(forwarder, '.');
+
+		if (!separator || separator == forwarder || !separator[1])
+		{
+			return nullptr;
+		}
+
+		const SIZE_T moduleLength = static_cast<SIZE_T>(separator - forwarder);
+
+		if (moduleLength + 5 >= sizeof(moduleName))
+		{
+			return nullptr;
+		}
+
+		memcpy(moduleName, forwarder, moduleLength);
+		moduleName[moduleLength] = '\0';
+
+		// Forwarder module names normally omit the DLL extension.
+		if (moduleLength < 4 ||
+			_stricmp(moduleName + moduleLength - 4, ".dll") != 0)
+		{
+			strcat_s(moduleName, sizeof(moduleName), ".dll");
+		}
+
+		functionName = separator + 1;
+
+		HMODULE targetModule = GetModuleHandleA(moduleName);
+
+		if (!targetModule)
+		{
+			targetModule = LoadLibraryA(moduleName);
+		}
+
+		if (!targetModule)
+		{
+			return nullptr;
+		}
+
+		if (functionName[0] == '#')
+		{
+			char* end = nullptr;
+			const unsigned long ordinal = strtoul(functionName + 1, &end, 10);
+
+			if (!end || *end || !ordinal || ordinal > 0xFFFF)
+			{
+				return nullptr;
+			}
+
+			return ::GetProcAddress(targetModule, MAKEINTRESOURCEA(static_cast<WORD>(ordinal)));
+		}
+
+		return ::GetProcAddress(targetModule, functionName);
+	}
+}
+
 // Get pointer for function name from binary file in memory
 FARPROC Hook::GetProcAddress(HMODULE hModule, LPCSTR functionName)
 {
 	if (!hModule || !functionName)
 	{
 		Logging::LogFormat(__FUNCTION__ " Invalid module or function name.");
+
 		return nullptr;
 	}
 
-	// Use Windows' built-in function as fallback
-	FARPROC fallback = ::GetProcAddress(hModule, functionName);
-	if (!fallback)
+	auto GetFallback = [&]() -> FARPROC
 	{
-		if (HIWORD(functionName) == 0)
-		{
-			Logging::LogFormat(__FUNCTION__ " Windows API couldn't find ordinal %u", LOWORD(functionName));
-		}
-		else
-		{
-			Logging::LogFormat(__FUNCTION__ " Windows API couldn't find %s", functionName);
-		}
-	}
+		return ::GetProcAddress(hModule, functionName);
+	};
+
+	const BYTE* base = reinterpret_cast<const BYTE*>(hModule);
+	const bool isOrdinal = (reinterpret_cast<ULONG_PTR>(functionName) >> 16) == 0;
+
+	const WORD requestedOrdinal = static_cast<WORD>(reinterpret_cast<ULONG_PTR>(functionName));
 
 	__try
 	{
-		auto* dos = reinterpret_cast<const IMAGE_DOS_HEADER*>(hModule);
-		if (dos->e_magic != IMAGE_DOS_SIGNATURE)
+		// Validate DOS header.
+		if (!IsReadableMemory(base, sizeof(IMAGE_DOS_HEADER)))
 		{
-			Logging::LogFormat(__FUNCTION__ " Not a valid DOS header.");
-			return fallback;
+			Logging::LogFormat(__FUNCTION__ " DOS header is not readable.");
+
+			return GetFallback();
 		}
 
-		auto* nt = reinterpret_cast<const IMAGE_NT_HEADERS*>(
-			reinterpret_cast<const BYTE*>(hModule) + dos->e_lfanew);
+		const auto* dos = reinterpret_cast<const IMAGE_DOS_HEADER*>(base);
+
+		if (dos->e_magic != IMAGE_DOS_SIGNATURE ||
+			dos->e_lfanew < static_cast<LONG>(sizeof(IMAGE_DOS_HEADER)))
+		{
+			Logging::LogFormat(__FUNCTION__ " Invalid DOS header.");
+
+			return GetFallback();
+		}
+
+		// Validate NT headers.
+		const DWORD ntOffset = static_cast<DWORD>(dos->e_lfanew);
+
+		if (!IsReadableMemory(base + ntOffset, sizeof(IMAGE_NT_HEADERS)))
+		{
+			Logging::LogFormat(__FUNCTION__ " NT headers are not readable.");
+
+			return GetFallback();
+		}
+
+		const auto* nt = reinterpret_cast<const IMAGE_NT_HEADERS*>(base + ntOffset);
+
 		if (nt->Signature != IMAGE_NT_SIGNATURE)
 		{
-			Logging::LogFormat(__FUNCTION__ " Not a valid NT header.");
-			return fallback;
+			Logging::LogFormat(__FUNCTION__ " Invalid NT signature.");
+
+			return GetFallback();
 		}
 
-		const IMAGE_DATA_DIRECTORY& exportDir = nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_EXPORT];
-		if (!exportDir.VirtualAddress || !exportDir.Size)
+#ifdef _WIN64
+		if (nt->OptionalHeader.Magic != IMAGE_NT_OPTIONAL_HDR64_MAGIC)
+#else
+		if (nt->OptionalHeader.Magic != IMAGE_NT_OPTIONAL_HDR32_MAGIC)
+#endif
 		{
-			Logging::LogFormat(__FUNCTION__ " No export directory present.");
-			return fallback;
+			Logging::LogFormat(__FUNCTION__ " Invalid optional header magic.");
+
+			return GetFallback();
 		}
 
-		auto* exports = reinterpret_cast<const IMAGE_EXPORT_DIRECTORY*>(
-			reinterpret_cast<const BYTE*>(hModule) + exportDir.VirtualAddress);
-
-		const DWORD* funcAddrs = reinterpret_cast<const DWORD*>(
-			reinterpret_cast<const BYTE*>(hModule) + exports->AddressOfFunctions);
-		const DWORD* nameAddrs = reinterpret_cast<const DWORD*>(
-			reinterpret_cast<const BYTE*>(hModule) + exports->AddressOfNames);
-		const WORD* ordinals = reinterpret_cast<const WORD*>(
-			reinterpret_cast<const BYTE*>(hModule) + exports->AddressOfNameOrdinals);
-
-		// Handle ordinal lookup
-		if (HIWORD(functionName) == 0)
+		if (nt->FileHeader.SizeOfOptionalHeader < sizeof(IMAGE_OPTIONAL_HEADER))
 		{
-			WORD ordinal = LOWORD(functionName);
-			WORD base = static_cast<WORD>(exports->Base);
+			Logging::LogFormat(__FUNCTION__ " Invalid optional header size.");
 
-			if (ordinal < base || (ordinal - base) >= (int)exports->NumberOfFunctions)
+			return GetFallback();
+		}
+
+		const DWORD imageSize = nt->OptionalHeader.SizeOfImage;
+
+		if (!imageSize ||
+			imageSize < sizeof(IMAGE_DOS_HEADER) ||
+			ntOffset > imageSize ||
+			sizeof(IMAGE_NT_HEADERS) > imageSize - ntOffset)
+		{
+			Logging::LogFormat(__FUNCTION__ " Invalid image size.");
+
+			return GetFallback();
+		}
+
+		// Validate export directory availability.
+		const IMAGE_DATA_DIRECTORY& exportData = nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_EXPORT];
+
+		if (!exportData.VirtualAddress ||
+			exportData.Size < sizeof(IMAGE_EXPORT_DIRECTORY) ||
+			!IsValidImageRange(base, imageSize, exportData.VirtualAddress, exportData.Size))
+		{
+			Logging::LogFormat(__FUNCTION__ " Invalid or missing export directory.");
+
+			return GetFallback();
+		}
+
+		const DWORD exportStart = exportData.VirtualAddress;
+		const DWORD exportEnd = exportStart + exportData.Size;
+
+		const auto* exports = reinterpret_cast<const IMAGE_EXPORT_DIRECTORY*>(base + exportStart);
+
+		const DWORD functionCount = exports->NumberOfFunctions;
+		const DWORD nameCount = exports->NumberOfNames;
+
+		if (!functionCount ||
+			functionCount > imageSize / sizeof(DWORD) ||
+			nameCount > functionCount ||
+			nameCount > imageSize / sizeof(DWORD))
+		{
+			Logging::LogFormat(__FUNCTION__ " Invalid export counts.");
+
+			return GetFallback();
+		}
+
+		// Validate export address arrays.
+		if (!IsValidImageRange(base, imageSize, exports->AddressOfFunctions, static_cast<SIZE_T>(functionCount) * sizeof(DWORD)))
+		{
+			Logging::LogFormat(__FUNCTION__ " Invalid function address table.");
+
+			return GetFallback();
+		}
+
+		const DWORD* funcAddrs = reinterpret_cast<const DWORD*>(base + exports->AddressOfFunctions);
+
+		const WORD* ordinals = nullptr;
+		const DWORD* nameAddrs = nullptr;
+
+		if (nameCount)
+		{
+			if (!IsValidImageRange(base, imageSize, exports->AddressOfNames, static_cast<SIZE_T>(nameCount) * sizeof(DWORD)) ||
+				!IsValidImageRange(base, imageSize, exports->AddressOfNameOrdinals, static_cast<SIZE_T>(nameCount) * sizeof(WORD)))
 			{
-				Logging::LogFormat(__FUNCTION__ " Ordinal %u out of range (Base=%u Count=%u)", ordinal, base, exports->NumberOfFunctions);
-				return fallback;
+				Logging::LogFormat(__FUNCTION__ " Invalid export name tables.");
+
+				return GetFallback();
 			}
 
-			DWORD rva = funcAddrs[ordinal - base];
-			return reinterpret_cast<FARPROC>(reinterpret_cast<const BYTE*>(hModule) + rva);
+			nameAddrs = reinterpret_cast<const DWORD*>(base + exports->AddressOfNames);
+
+			ordinals = reinterpret_cast<const WORD*>(base + exports->AddressOfNameOrdinals);
 		}
-		// Handle name lookup
+
+		DWORD functionIndex = MAXDWORD;
+
+		// Ordinal lookup.
+		if (isOrdinal)
+		{
+			const DWORD ordinalBase = exports->Base;
+
+			if (requestedOrdinal < ordinalBase ||
+				static_cast<DWORD>(requestedOrdinal) - ordinalBase >= functionCount)
+			{
+				Logging::LogFormat(__FUNCTION__ " Ordinal %u out of range (Base=%u Count=%u).", requestedOrdinal, ordinalBase, functionCount);
+
+				return GetFallback();
+			}
+
+			functionIndex = requestedOrdinal - ordinalBase;
+		}
+		// Name lookup.
 		else
 		{
-			for (DWORD i = 0; i < exports->NumberOfNames; ++i)
-			{
-				const char* name = reinterpret_cast<const char*>(
-					reinterpret_cast<const BYTE*>(hModule) + nameAddrs[i]);
+			char exportName[MAX_EXPORT_NAME_LENGTH] = {};
 
-				if (strcmp(functionName, name) == 0)
+			for (DWORD i = 0; i < nameCount; ++i)
+			{
+				if (ordinals[i] >= functionCount)
 				{
-					WORD ordinal = ordinals[i];
-					DWORD rva = funcAddrs[ordinal];
-					return reinterpret_cast<FARPROC>(reinterpret_cast<const BYTE*>(hModule) + rva);
+					continue;
+				}
+
+				char currentName[MAX_EXPORT_NAME_LENGTH] = {};
+
+				if (!ReadImageString(base, imageSize, nameAddrs[i], currentName, sizeof(currentName)))
+				{
+					continue;
+				}
+
+				// Compare without allowing an unbounded string read.
+				bool matches = true;
+
+				for (SIZE_T j = 0; j < sizeof(exportName); ++j)
+				{
+					if (!IsReadableMemory(functionName + j, 1))
+					{
+						matches = false;
+						break;
+					}
+
+					const char c = functionName[j];
+
+					if (c != currentName[j])
+					{
+						matches = false;
+						break;
+					}
+
+					if (!c)
+					{
+						break;
+					}
+
+					if (j == sizeof(exportName) - 1)
+					{
+						matches = false;
+					}
+				}
+
+				if (matches)
+				{
+					functionIndex = ordinals[i];
+					break;
 				}
 			}
+
+			if (functionIndex == MAXDWORD)
+			{
+				Logging::LogFormat(__FUNCTION__ " Export name not found.");
+
+				return GetFallback();
+			}
 		}
+
+		const DWORD functionRva = funcAddrs[functionIndex];
+
+		if (!functionRva)
+		{
+			Logging::LogFormat(__FUNCTION__ " Export has a NULL address.");
+
+			return GetFallback();
+		}
+
+		if (functionRva >= imageSize)
+		{
+			Logging::LogFormat(__FUNCTION__ " Export RVA is outside the image.");
+
+			return GetFallback();
+		}
+
+		// A function RVA inside the export directory is a forwarder.
+		if (functionRva >= exportStart &&
+			functionRva < exportEnd)
+		{
+			char forwarder[MAX_EXPORT_NAME_LENGTH] = {};
+
+			if (!ReadImageString(base, imageSize, functionRva, forwarder, sizeof(forwarder)))
+			{
+				Logging::LogFormat(__FUNCTION__ " Invalid forwarded export.");
+
+				return GetFallback();
+			}
+
+			return ResolveForwardedExport(forwarder);
+		}
+
+		return reinterpret_cast<FARPROC>(const_cast<BYTE*>(base + functionRva));
 	}
 	__except (EXCEPTION_EXECUTE_HANDLER)
 	{
-		Logging::LogFormat(__FUNCTION__ " Exception caught while parsing export table. Code=0x%08X", GetExceptionCode());
-	}
+		Logging::LogFormat(__FUNCTION__ " Exception while parsing exports. Code=0x%08X", GetExceptionCode());
 
-	if (HIWORD(functionName) == 0)
-	{
-		Logging::LogFormat(__FUNCTION__ " Ordinal %u not found in export table.", LOWORD(functionName));
+		return GetFallback();
 	}
-	else
-	{
-		Logging::LogFormat(__FUNCTION__ " %s not found in export table.", functionName);
-	}
-
-	return fallback;
 }
 
 std::string Hook::funcPtrToStr(const void* funcPtr)
