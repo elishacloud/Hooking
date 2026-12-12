@@ -35,8 +35,8 @@ namespace Hook
 
 	bool IsUnsupportedInstruction(BYTE* src);
 	bool CheckPadding(BYTE* patch_address);
-	void* OverwriteHeaderWithPadding(BYTE* patch_address, const char* apiname, void* hookproc, DWORD ByteNum);
-	void* RewriteHeader(BYTE* patch_address, const char* apiname, void* hookproc, DWORD ByteNum);
+	void* OverwriteHeaderWithPadding(BYTE* patch_address, const char* apiname, void* hookproc, DWORD ByteNum, volatile FARPROC& procaddr);
+	void* RewriteHeader(BYTE* patch_address, const char* apiname, void* hookproc, DWORD ByteNum, volatile FARPROC& procaddr);
 }
 
 inline bool Hook::IsUnsupportedInstruction(BYTE* src)
@@ -59,7 +59,7 @@ inline bool Hook::CheckPadding(BYTE* patch_address)
 		memcmp("\x00\x00\x00\x00\x00", patch_address, 5) == S_OK);			// Alternative padding
 }
 
-inline void* Hook::OverwriteHeaderWithPadding(BYTE* patch_address, const char* apiname, void* hookproc, DWORD ByteNum)
+inline void* Hook::OverwriteHeaderWithPadding(BYTE* patch_address, const char* apiname, void* hookproc, DWORD ByteNum, volatile FARPROC& procaddr)
 {
 	if (!patch_address || !apiname || !hookproc || ByteNum < 2 || ByteNum + 2 > buff_size)
 	{
@@ -79,6 +79,7 @@ inline void* Hook::OverwriteHeaderWithPadding(BYTE* patch_address, const char* a
 	DWORD mem_size = (((ByteNum + 5) / 8) + 2) * 8;
 	BYTE* new_mem = (BYTE*)VirtualAlloc(nullptr, mem_size, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
 	DWORD dwNull = 0;
+	HOTPATCH tmpMemory;
 	if (!new_mem || VirtualProtect(new_mem, mem_size, PAGE_EXECUTE_READWRITE, &dwNull) == FALSE)
 	{
 		Logging::LogFormat(__FUNCTION__ " Error: access denied.  Cannot mark memory as executable api=%s at addr=%p err=%x", apiname, new_mem, GetLastError());
@@ -111,9 +112,9 @@ inline void* Hook::OverwriteHeaderWithPadding(BYTE* patch_address, const char* a
 		*(new_mem + ByteNum) = 0xE9; // jmp (4-byte relative)
 		*((DWORD*)(new_mem + ByteNum + 1)) = (DWORD)patch_address - (DWORD)new_mem; // relative address
 	}
+	procaddr = (FARPROC)new_mem;
 
 	// Backup memory
-	HOTPATCH tmpMemory;
 	tmpMemory.procaddr = patch_address;
 	tmpMemory.alocmemaddr = new_mem;
 	ReadProcessMemory(GetCurrentProcess(), patch_address, tmpMemory.lpOrgBuffer, buff_size, nullptr);
@@ -148,7 +149,7 @@ inline void* Hook::OverwriteHeaderWithPadding(BYTE* patch_address, const char* a
 	return new_mem;
 }
 
-inline void* Hook::RewriteHeader(BYTE* patch_address, const char* apiname, void* hookproc, DWORD ByteNum)
+inline void* Hook::RewriteHeader(BYTE* patch_address, const char* apiname, void* hookproc, DWORD ByteNum, volatile FARPROC& procaddr)
 {
 	if (!patch_address || !apiname || !hookproc || ByteNum < 5 || ByteNum + 5 > buff_size)
 	{
@@ -168,6 +169,7 @@ inline void* Hook::RewriteHeader(BYTE* patch_address, const char* apiname, void*
 	DWORD mem_size = (((ByteNum + 5) / 8) + 2) * 8;
 	BYTE* new_mem = (BYTE*)VirtualAlloc(nullptr, mem_size, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
 	DWORD dwNull = 0;
+	HOTPATCH tmpMemory;
 	if (!new_mem || VirtualProtect(new_mem, mem_size, PAGE_EXECUTE_READWRITE, &dwNull) == FALSE)
 	{
 		Logging::LogFormat(__FUNCTION__ " Error: access denied.  Cannot mark memory as executable api=%s at addr=%p err=%x", apiname, new_mem, GetLastError());
@@ -195,9 +197,9 @@ inline void* Hook::RewriteHeader(BYTE* patch_address, const char* apiname, void*
 		BYTE* CallJmpAddress = (BYTE*)(*(DWORD*)(patch_address + 6) + (DWORD)patch_address + 10); // address to call/jmp
 		*((DWORD*)(new_mem + 1)) = (DWORD)CallJmpAddress - (DWORD)new_mem - 5; // relative address
 	}
+	procaddr = (FARPROC)new_mem;
 
 	// Backup memory
-	HOTPATCH tmpMemory;
 	tmpMemory.procaddr = patch_address;
 	tmpMemory.alocmemaddr = new_mem;
 	ReadProcessMemory(GetCurrentProcess(), patch_address, tmpMemory.lpOrgBuffer, buff_size, nullptr);
@@ -231,7 +233,7 @@ inline void* Hook::RewriteHeader(BYTE* patch_address, const char* apiname, void*
 	return new_mem;
 }
 
-void* Hook::HotPatch(void* apiproc, const char* apiname, void* hookproc)
+void* Hook::HotPatch(void* apiproc, const char* apiname, void* hookproc, volatile FARPROC& procaddr)
 {
 #ifdef _DEBUG
 	Logging::LogFormat(__FUNCTION__ " api=%s addr=%p hook=%p", apiname, apiproc, hookproc);
@@ -308,12 +310,12 @@ void* Hook::HotPatch(void* apiproc, const char* apiname, void* hookproc)
 	// Overwrite API with padding
 	if (IsPadding && instructionSize < 5)
 	{
-		return OverwriteHeaderWithPadding(patch_address, apiname, hookproc, instructionSize);
+		return OverwriteHeaderWithPadding(patch_address, apiname, hookproc, instructionSize, procaddr);
 	}
 
 	// Rewrite API header
 	else
 	{
-		return RewriteHeader(patch_address, apiname, hookproc, instructionSize);
+		return RewriteHeader(patch_address, apiname, hookproc, instructionSize, procaddr);
 	}
 }

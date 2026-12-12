@@ -16,5 +16,5 @@ namespace Hook
 	HMODULE GetModuleHandle(char* ProcName);
 
 	// HotPatch hooks
-	void* HotPatch(void* apiproc, const char* apiname, void* hookproc);
+	void* HotPatch(void* apiproc, const char* apiname, void* hookproc, volatile FARPROC& procaddr);
 }
